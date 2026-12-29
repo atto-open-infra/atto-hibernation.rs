@@ -21,11 +21,13 @@ impl From<authority::Error> for Error {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ticket {
+    instance: u64,
     actor: String,
     epoch: u64,
     id: u64,
 }
 pub struct Resident<T> {
+    instance: u64,
     actor: String,
     guard: Guard,
     value: Option<T>,
@@ -39,7 +41,13 @@ impl<T> Resident<T> {
         if record.phase != Phase::Active || limit == 0 {
             return Err(Error::InvalidRecord);
         }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let instance = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .map_err(|_| Error::Exhausted)?;
         Ok(Self {
+            instance,
             actor: record.actor.clone(),
             guard: record.guard(),
             value: Some(value),
@@ -62,13 +70,15 @@ impl<T> Resident<T> {
         self.sequence = self.sequence.checked_add(1).ok_or(Error::Exhausted)?;
         self.in_flight.insert(self.sequence);
         Ok(Ticket {
+            instance: self.instance,
             actor: self.actor.clone(),
             epoch: self.guard.epoch,
             id: self.sequence,
         })
     }
     pub fn retire(&mut self, ticket: Ticket) -> Result<(), Error> {
-        if ticket.actor != self.actor
+        if ticket.instance != self.instance
+            || ticket.actor != self.actor
             || ticket.epoch != self.guard.epoch
             || !self.in_flight.remove(&ticket.id)
         {
@@ -170,6 +180,21 @@ mod tests {
         let fresh = resident.admit().unwrap();
         assert_eq!(resident.retire(ticket), Err(Error::InvalidTicket));
         resident.retire(fresh).unwrap();
+    }
+    #[test]
+    fn reattachment_cannot_retire_another_residents_work() {
+        let mut store = MemoryStore::default();
+        let record = authority::create(&mut store, "actor", "owner", vec![]).unwrap();
+        let mut first = Resident::attach(&record, (), 1).unwrap();
+        let stale = first.admit().unwrap();
+        let mut second = Resident::attach(&record, (), 1).unwrap();
+        let active = second.admit().unwrap();
+        assert_ne!(active, stale);
+        second.drain();
+        assert_eq!(second.retire(stale), Err(Error::InvalidTicket));
+        assert_eq!(second.sleep(&mut store, |_| vec![]), Err(Error::Busy));
+        second.retire(active).unwrap();
+        second.sleep(&mut store, |_| vec![]).unwrap();
     }
     #[test]
     fn stale_resident_does_not_drop_state() {
